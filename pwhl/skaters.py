@@ -47,7 +47,10 @@ class SkaterContext:
                 c[f"pts_p{min(g['period'] or 1, 4)}"] += 1
                 if role in ("g", "a1"):
                     c["primary"] += 1
-                self.game_credit[(g["game_id"], pid)][role] += 1
+                gc = self.game_credit[(g["game_id"], pid)]
+                gc[role] += 1
+                gc[strength] += 1
+                gc[f"p{min(g['period'] or 1, 4)}"] += 1
 
         # shots by shooter; only player-games where play-by-play matches the box score
         by_pg = defaultdict(list)
@@ -122,6 +125,21 @@ def _profile(ctx: SkaterContext, pid, sids, kind, teams, players):
         for k, v in ctx.credit.get((sid, pid), {}).items():
             cr[k] += v
 
+    S = [s for sid in sids for s in ctx.shots_by.get((sid, pid), [])]
+    S_loc = [s for s in S if s["xg"] is not None and not s["empty_net"]]
+    # per-game shot detail: tracked shots, goals, ixG, HD shots, HD goals, rebound goals, distance sum
+    shot_game = defaultdict(lambda: [0, 0, 0.0, 0, 0, 0, 0.0])
+    for s in S_loc:
+        a = shot_game[s["game_id"]]
+        hd = s["zone"] == "high"
+        a[0] += 1
+        a[1] += s["is_goal"]
+        a[2] += s["xg"]
+        a[3] += hd
+        a[4] += hd and s["is_goal"]
+        a[5] += bool(s["rebound"] and s["is_goal"])
+        a[6] += s["dist"]
+
     # streaks and game log
     log_out, pt_streak, best_pt, g_streak, best_g = [], 0, 0, 0, 0
     multi, hats = 0, 0
@@ -139,13 +157,20 @@ def _profile(ctx: SkaterContext, pid, sids, kind, teams, players):
         multi += pts >= 2
         hats += g["goals"] >= 3
         gc = ctx.game_credit.get((g["game_id"], pid), {})
+        sg = shot_game.get(g["game_id"], [0, 0, 0.0, 0, 0, 0, 0.0])
         log_out.append([g["game_date"], teams.get((g["season_id"], g["opp_team_id"]), "?"),
                         g["is_home"], g["goals"], g["assists"], g["plusminus"], g["pim"],
                         g["shots"], g["hits"], g["blocks"], g["fo_wins"], g["fo_attempts"],
-                        gc.get("a1", 0), cum, g["game_id"]])
+                        gc.get("a1", 0), cum, g["game_id"],
+                        teams.get((g["season_id"], g["team_id"]), "?"),
+                        g["ppg"], g["shg"], g["gwg"],
+                        gc.get("g", 0), gc.get("a2", 0), gc.get("ev", 0), gc.get("pp", 0),
+                        gc.get("sh", 0), gc.get("p1", 0), gc.get("p2", 0), gc.get("p3", 0),
+                        gc.get("p4", 0),
+                        sg[0], sg[1], round(sg[2], 6), sg[3], int(sg[4]), sg[5], round(sg[6], 6),
+                        g["season_id"],
+                        g["shots"] if (g["game_id"], pid) in ctx.covered_games else 0])
 
-    S = [s for sid in sids for s in ctx.shots_by.get((sid, pid), [])]
-    S_loc = [s for s in S if s["xg"] is not None and not s["empty_net"]]
     ixg = sum(s["xg"] for s in S_loc)
     loc_goals = sum(s["is_goal"] for s in S_loc)
     hd = [s for s in S_loc if s["zone"] == "high"]
@@ -154,7 +179,7 @@ def _profile(ctx: SkaterContext, pid, sids, kind, teams, players):
         x, y = s["x"], s["y"]
         if not s.get("attack_right", True):
             x, y = 600 - x, 300 - y
-        shot_map.append([x, y, s["is_goal"], round(s["xg"], 3)])
+        shot_map.append([x, y, s["is_goal"], round(s["xg"], 3), s["game_id"]])
     types = defaultdict(lambda: [0, 0])
     for s in S:
         lab = s["shot_type_desc"] or "Unspecified"
@@ -193,21 +218,26 @@ def _profile(ctx: SkaterContext, pid, sids, kind, teams, players):
         "cur_pt_streak": pt_streak if kind != "career" else None,
         "cur_g_streak": g_streak if kind != "career" else None,
         "loc_shots": len(S_loc), "loc_coverage": _pct(len(S), t["shots"]),
-        "ixg": round(ixg, 2) if S_loc else None, "loc_goals": loc_goals if S_loc else None,
-        "gax": round(loc_goals - ixg, 2) if S_loc else None,
-        "ixg_per_shot": _pct(ixg, len(S_loc), 3),
+        "ixg": round(ixg, 8) if S_loc else None, "loc_goals": loc_goals if S_loc else None,
+        "gax": round(loc_goals - ixg, 8) if S_loc else None,
+        "ixg_per_shot": _pct(ixg, len(S_loc)),
         "hd_shots": len(hd), "hd_goals": sum(s["is_goal"] for s in hd),
         "hd_share": _pct(len(hd), len(S_loc)),
-        "avg_shot_dist": round(sum(s["dist"] for s in S_loc) / len(S_loc), 1) if S_loc else None,
+        "avg_shot_dist": round(sum(s["dist"] for s in S_loc) / len(S_loc), 8) if S_loc else None,
         "rebound_goals": sum(1 for s in S_loc if s["rebound"] and s["is_goal"]),
         "shot_types": {k: {"shots": v[0], "goals": v[1]} for k, v in
                        sorted(types.items(), key=lambda kv: -kv[1][0])},
         "shot_map": shot_map,
-        "games": log_out if kind != "career" else [],
+        "games": log_out if kind != "career" else [],  # career ranges use the season groups
         "seasons_played": len({r["season_id"] for r in rows}),
     }
 
 
 # columns of each game-log row (kept compact for page size)
 GAME_COLS = ["date", "opp", "home", "g", "a", "pm", "pim", "sog", "hits", "blk", "fow", "foa",
-             "a1", "cum_pts", "game_id"]
+             "a1", "cum_pts", "game_id",
+             # detail used to rebuild any date range in the dashboard
+             "team", "ppg", "shg", "gwg",
+             "pxp_g", "a2", "ev_pts", "pp_pts", "sh_pts", "pts_p1", "pts_p2", "pts_p3", "pts_p4",
+             "loc_shots", "loc_goals", "ixg", "hd_shots", "hd_goals", "rebound_goals", "dist_sum",
+             "season_id", "cov_shots"]

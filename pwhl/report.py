@@ -174,6 +174,8 @@ svg text { fill:var(--ink2); font-size:11px; }
 <div class="controls">
   <span class="seg" id="mode"><button data-m="goalies" class="on">Goalies</button><button data-m="skaters">Skaters</button></span>
   <label>Season <select id="season"></select></label>
+  <label>Dates <select id="preset"><option value="">Whole season</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="custom">Custom range</option></select></label>
+  <span id="dates" hidden><input type="date" id="from" aria-label="From date"> to <input type="date" id="to" aria-label="To date"></span>
   <label>Min. GP <input type="number" id="mingp" min="0"></label>
   <label class="sk">Position <select id="pos"><option value="">All</option><option value="F">Forwards</option><option value="D">Defenders</option></select></label>
   <label class="sk"><input type="checkbox" id="rookies"> Rookies only</label>
@@ -205,12 +207,113 @@ const pct = v => v == null ? '–' : rnd(v * 100, 1).toFixed(1) + '%';
 const cls = v => v == null ? '' : v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
-function season() { return DATA.seasons.find(s => s.id === state.season); }
+function baseSeason() { return DATA.seasons.find(s => s.id === state.season); }
+let rangeCache = {};
+function season() {
+  const b = baseSeason(); if (!state.range) return b;
+  const k = `${b.id}|${state.range.from}|${state.range.to}`;
+  if (rangeCache.k !== k) rangeCache = {k, v: rangeSeason(b, state.range.from, state.range.to)};
+  return rangeCache.v;
+}
+
+// ---- date ranges: every number is rebuilt from the game-by-game rows ----
+const pad2 = n => String(n).padStart(2, '0');
+const addDays = (d, n) => { const [y, m, dd] = d.split('-').map(Number); return new Date(Date.UTC(y, m - 1, dd + n)).toISOString().slice(0, 10); };
+const fmtDay = (d, yr) => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', yr ? {month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'} : {month: 'short', day: 'numeric', timeZone: 'UTC'});
+const rangeLabel = (f, t) => f === t ? fmtDay(f, 1) : `${fmtDay(f, f.slice(0, 4) !== t.slice(0, 4))} – ${fmtDay(t, 1)}`;
+function extent(b) {
+  const ds = b.goalies.flatMap(g => g.games.map(x => x.date)).filter(Boolean).sort();
+  return ds.length ? [ds[0], ds[ds.length - 1]] : [null, null];
+}
+const sumBy = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
+function teamsOf(rows) { const c = []; for (const r of rows) if (!c.includes(r.team)) c.push(r.team); return c.join('/') || '?'; }
+
+function rangeGoalie(g, G) {
+  const sa = sumBy(G, 'sa'), sv = sumBy(G, 'sv'), ga = sumBy(G, 'ga'), secs = sumBy(G, 'toi');
+  const starts = G.filter(x => x.started).length, qs = G.filter(x => x.qs).length;
+  const ls = sumBy(G, 'ls'), lg = sumBy(G, 'lg'), xga = sumBy(G, 'xga'), dsum = sumBy(G, 'dsum');
+  const locSecs = sumBy(G.filter(x => x.ls > 0), 'toi');
+  const z = Array(9).fill(0); for (const x of G) if (x.zn) x.zn.forEach((v, i) => z[i] += v);
+  const zone = i => ({shots: z[i], goals: z[i + 1], sv_pct: z[i] ? (z[i] - z[i + 1]) / z[i] : null,
+    xsv_pct: z[i] ? (z[i] - z[i + 2]) / z[i] : null, gsax: z[i + 2] - z[i + 1]});
+  const gas = [0, 0, 0, 0]; for (const x of G) x.gas.forEach((v, i) => gas[i] += v);
+  const ids = new Set(G.map(x => x.game_id)), dec = d => G.filter(x => x.dec === d).length;
+  return {...g, team: teamsOf(G), gp: G.length, seconds: secs, minutes: `${Math.floor(secs / 60)}:${pad2(secs % 60)}`,
+    w: dec('W'), l: dec('L'), otl: dec('OTL'), sol: dec('SOL'), so: G.filter(x => x.so).length,
+    sa, sv, ga, en_ga: null, sv_pct: sa ? sv / sa : null, gaa: secs ? ga * 3600 / secs : null,
+    sa_per60: secs ? sa * 3600 / secs : null, so_attempts: null, so_ga: null, so_sv_pct: null,
+    starts, qs, qs_pct: starts ? qs / starts : null, rbs: G.filter(x => x.rbs).length,
+    ga_by_strength: {ev: gas[0], pp: gas[1], sh: gas[2], ps: gas[3]},
+    loc_shots: ls, loc_coverage: sa ? ls / sa : null, xga, gsax: ls ? xga - lg : null,
+    gsax_per60: locSecs ? (xga - lg) * 3600 / locSecs : null, xsv_pct: ls ? (ls - xga) / ls : null,
+    loc_sv_pct: ls ? (ls - lg) / ls : null, dsv_pct: ls ? (xga - lg) / ls : null, avg_shot_dist: ls ? dsum / ls : null,
+    zones: {high: zone(0), medium: zone(3), low: zone(6)}, shot_types: null, periods: null, rebound: null, ht_quality: null,
+    shot_map: g.shot_map.filter(p => ids.has(p[4])), games: G};
+}
+
+function rangeSkater(p, R) {
+  const t = k => sumBy(R, k);
+  const gp = R.length, g = t('g'), a = t('a'), sog = t('sog'), pts = g + a, ppg = t('ppg'), ppp = t('pp_pts');
+  const fow = t('fow'), foa = t('foa'), ls = t('loc_shots'), lg = t('loc_goals'), ixg = t('ixg'), hds = t('hd_shots');
+  let best = 0, cur = 0, bestG = 0, curG = 0, multi = 0, hats = 0, cum = 0, prev = null;
+  const rows = R.map(r => {
+    if (r.season_id !== prev) { cur = curG = 0; prev = r.season_id; }  // streaks reset each season
+    const x = r.g + r.a; cum += x; cur = x ? cur + 1 : 0; curG = r.g ? curG + 1 : 0;
+    best = Math.max(best, cur); bestG = Math.max(bestG, curG); multi += x >= 2; hats += r.g >= 3;
+    return {...r, cum_pts: cum};
+  });
+  const ids = new Set(R.map(r => r.game_id));
+  return {...p, team: teamsOf(R), gp, g, a, pts, pm: t('pm'), pim: t('pim'), sog, sh_pct: sog ? g / sog : null,
+    ppg, ppa: ppp - ppg, ppp, shg: t('shg'), shp: t('sh_pts'), gwg: t('gwg'), otg: null, eng: null, first_goals: null,
+    hits: t('hits'), blocks: t('blk'), fow, foa, fo_pct: foa ? fow / foa : null, so_g: null, so_att: null, minors: null, majors: null,
+    toi: null, toi_gp: null, pts_gp: pts / gp, g_gp: g / gp, sog_gp: sog / gp, pts60: null, g60: null,
+    primary_pts: t('pxp_g') + t('a1'), a1: t('a1'), a2: t('a2'), ev_pts: t('ev_pts'),
+    pts_by_period: [t('pts_p1'), t('pts_p2'), t('pts_p3'), t('pts_p4')], multi_pt_games: multi, hat_tricks: hats,
+    best_pt_streak: best, best_g_streak: bestG, streak_active: false, cur_pt_streak: cur, cur_g_streak: curG,
+    loc_shots: ls, loc_coverage: sog ? t('cov_shots') / sog : null, ixg: ls ? ixg : null, loc_goals: ls ? lg : null,
+    gax: ls ? lg - ixg : null, ixg_per_shot: ls ? ixg / ls : null, hd_shots: hds, hd_goals: t('hd_goals'),
+    hd_share: ls ? hds / ls : null, avg_shot_dist: ls ? t('dist_sum') / ls : null, rebound_goals: t('rebound_goals'),
+    shot_types: null, shot_map: p.shot_map.filter(q => ids.has(q[4])), games: rows, _rows: rows,
+    seasons_played: new Set(R.map(r => r.season_id)).size};
+}
+
+function rangeSeason(b, from, to) {
+  const inR = d => d >= from && d <= to, C = DATA.skater_game_cols;
+  const goalies = [], teamGames = {}, gameIds = new Set();
+  let lgSa = 0, lgSv = 0, lgLoc = 0;
+  for (const g of b.goalies) {
+    const G = g.games.filter(x => inR(x.date));
+    for (const x of G) { (teamGames[x.team] ||= new Set()).add(x.game_id); gameIds.add(x.game_id); lgSa += x.sa; lgSv += x.sv; lgLoc += x.ls; }
+    if (G.length) goalies.push(rangeGoalie(g, G));
+  }
+  // skater game rows live on the single-season groups (career pages don't repeat them)
+  const groups = b.kind === 'career' ? DATA.seasons.filter(x => x.kind !== 'career' && b.season_ids.includes(+x.id)) : [b];
+  const rowsBy = new Map();
+  for (const grp of groups) for (const p of grp.skaters) for (const r of p.games) {
+    const o = Object.fromEntries(C.map((c, i) => [c, r[i]]));
+    if (!inR(o.date)) continue;
+    if (!rowsBy.has(p.player_id)) rowsBy.set(p.player_id, []);
+    rowsBy.get(p.player_id).push(o);
+  }
+  const skaters = []; let lgG = 0, lgS = 0;
+  for (const p of b.skaters) {
+    const R = (rowsBy.get(p.player_id) || []).sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : x.game_id - y.game_id);
+    if (!R.length) continue;
+    const r = rangeSkater(p, R); skaters.push(r); lgG += r.g; lgS += r.sog;
+  }
+  skaters.sort((x, y) => y.pts - x.pts || y.g - x.g || x.gp - y.gp);
+  return {...b, name: `${b.name}, ${rangeLabel(from, to)}`, isRange: true, complete: false, base: b,
+    final_games: gameIds.size, max_team_games: Math.max(0, ...Object.values(teamGames).map(s => s.size)),
+    league: {sv_pct: lgSa ? lgSv / lgSa : null, shots: lgSa, saves: lgSv, xg_shots: lgLoc, sh_pct: lgS ? lgG / lgS : null},
+    goalies, skaters};
+}
+const rangeNote = s => s.isRange ? ` <b>Date range ${esc(rangeLabel(state.range.from, state.range.to))}</b>: rebuilt from ${s.final_games} games' box scores and play-by-play.` : '';
 function qualified(s) {
   const m = +$('#mingp').value || 0;
   return s.goalies.filter(g => g.gp >= m);
 }
 function defaultMin(s) {
+  if (s.isRange) return Math.max(1, Math.round(s.max_team_games * (state.mode === 'skaters' ? 0.4 : 0.25)));
   if (state.mode === 'skaters') return s.kind === 'career' ? 20 : Math.max(1, Math.round(s.max_team_games * 0.4));
   return s.kind === 'career' ? 10 : Math.max(1, Math.round(s.max_team_games * 0.25));
 }
@@ -238,9 +341,9 @@ const COLS = [
   ['sv_pct','SV%',0,g=>f3(g.sv_pct)], ['gaa','GAA',0,g=>f2(g.gaa)], ['sa_per60','SA/60',0,g=>f2(g.sa_per60)],
   ['qs_pct','QS%',0,g=>pct(g.qs_pct)], ['rbs','RBS'],
   ['xga','xGA',0,g=>f2(g.xga)], ['gsax','GSAx',0,g=>`<span class="${cls(g.gsax)}">${sgn(g.gsax)}</span>`],
-  ['gsax_per60','GSAx/60',0,g=>`<span class="${cls(g.gsax_per60)}">${g.gsax_per60==null?'–':(g.gsax_per60>0?'+':'')+g.gsax_per60.toFixed(3)}</span>`],
+  ['gsax_per60','GSAx/60',0,g=>`<span class="${cls(g.gsax_per60)}">${g.gsax_per60==null?'–':(g.gsax_per60>0?'+':'')+rnd(g.gsax_per60,3).toFixed(3)}</span>`],
   ['hd','HD SV%',0,g=>f3(g.zones.high.sv_pct), g=>g.zones.high.sv_pct],
-  ['dsv_pct','dSV%',0,g=>`<span class="${cls(g.dsv_pct)}">${g.dsv_pct==null?'–':(g.dsv_pct>0?'+':'')+(g.dsv_pct*100).toFixed(1)}</span>`],
+  ['dsv_pct','dSV%',0,g=>`<span class="${cls(g.dsv_pct)}">${g.dsv_pct==null?'–':(g.dsv_pct>0?'+':'')+rnd(g.dsv_pct*100,1).toFixed(1)}</span>`],
 ];
 const TITLES = {sa_per60:'Shots against per 60 min', qs_pct:'Quality start % (of starts)', rbs:'Really bad starts (SV% < .850)',
   xga:'Expected goals against (from shot locations)', gsax:'Goals saved above expected', gsax_per60:'GSAx per 60 minutes',
@@ -254,7 +357,7 @@ function leaders() {
     if (x == null) return 1; if (y == null) return -1;
     return (typeof x === 'string' ? x.localeCompare(y) : x - y) * state.dir; });
   return `<div class="card"><h2>${esc(s.name)} goalie leaderboard</h2>
-    <p class="note">${rows.length} goalies with at least ${+$('#mingp').value||0} GP. League SV% ${f3(s.league.sv_pct)}.
+    <p class="note">${rows.length} goalies with at least ${+$('#mingp').value||0} GP. League SV% ${f3(s.league.sv_pct)}.${rangeNote(s)}${s.isRange ? ' QS uses each game\'s season league average; shootout and empty-net totals are season-only.' : ''}
     Official columns (GP through GAA) match thepwhl.com; QS%, xGA, GSAx, HD SV% and dSV% are calculated here. Click a column to sort and a row to open the goalie.
     <button class="btn" id="csv">Copy as CSV</button></p>
     <div class="scroll"><table><thead><tr>
@@ -283,11 +386,11 @@ function profile() {
     ['Quality starts', `${g.qs}/${g.starts}`, pct(g.qs_pct)],
     ['Record', `${g.w}-${g.l}-${g.otl}-${g.sol}`, `W-L-OTL-SOL · ${g.so} SO`],
     ['Shots against / 60', f2(g.sa_per60), rankOf(s, g, x => x.sa_per60)],
-    ['Shootout', g.so_attempts ? `${g.so_attempts - g.so_ga}/${g.so_attempts}` : '–', g.so_attempts ? f3(g.so_sv_pct) + ' SV%' : 'no attempts'],
+    s.isRange ? ['Shootout', '–', 'season view only'] : ['Shootout', g.so_attempts ? `${g.so_attempts - g.so_ga}/${g.so_attempts}` : '–', g.so_attempts ? f3(g.so_sv_pct) + ' SV%' : 'no attempts'],
   ];
   const splitRows = (obj) => Object.entries(obj).filter(([k, v]) => v.shots).map(([k, v]) =>
     `<tr><td class="l">${k}</td><td>${v.shots}</td><td>${v.goals}</td><td>${f3(v.sv_pct)}</td><td>${f3(v.xsv_pct)}</td><td class="${cls(v.gsax)}">${sgn(v.gsax)}</td></tr>`).join('');
-  const splitTable = (title, note, obj) => `<div class="card"><h2>${title}</h2><p class="note">${note}</p>
+  const splitTable = (title, note, obj) => !obj ? `<div class="card"><h2>${title}</h2><p class="note">Shown in the whole-season view: it needs shot-by-shot detail that isn't split by date.</p></div>` : `<div class="card"><h2>${title}</h2><p class="note">${note}</p>
     <table><thead><tr><th class="l"></th><th>Shots</th><th>Goals</th><th>SV%</th><th>Expected SV%</th><th>GSAx</th></tr></thead>
     <tbody>${splitRows(obj)}</tbody></table></div>`;
   const str = g.ga_by_strength;
@@ -298,7 +401,7 @@ function profile() {
     <div class="tiles">${tiles.map(t => `<div class="tile"><div class="k">${t[0]}</div><div class="v">${t[1]}</div><div class="r">${t[2]||'&nbsp;'}</div></div>`).join('')}</div>
     <p class="sub">Ranks are among goalies with at least ${+$('#mingp').value||0} GP (high-danger SV% needs 20+ high-danger shots). Location-based stats cover ${g.loc_shots} of ${g.sa} shots (${pct(g.loc_coverage)}).</p>
     <div class="grid2" style="margin-top:16px">
-      <div class="card"><h2>Shots faced, by location</h2><p class="note">Every tracked shot on goal against ${esc(g.last_name||g.name)}, net on the right. Average shot distance ${g.avg_shot_dist ?? '–'} ft.</p>
+      <div class="card"><h2>Shots faced, by location</h2><p class="note">Every tracked shot on goal against ${esc(g.last_name||g.name)}, net on the right. Average shot distance ${g.avg_shot_dist == null ? '–' : rnd(g.avg_shot_dist, 1).toFixed(1)} ft.</p>
         <div class="legend"><span><span class="sw" style="background:var(--s1)"></span>Save</span><span><span class="sw" style="background:var(--s2)"></span>Goal</span></div>
         <div id="rink"></div></div>
       <div class="card"><h2>Rolling 5-game SV%</h2><p class="note">Saves ÷ shots over the last 5 appearances; dashed line is the league average (${f3(s.league.sv_pct)}).</p>
@@ -308,7 +411,7 @@ function profile() {
       ${splitTable('By danger zone', `High: ${DATA.definitions.high_danger}. Medium: ${DATA.definitions.medium_danger}.`, {High: g.zones.high, Medium: g.zones.medium, Low: g.zones.low})}
       ${splitTable('By shot type', 'As recorded by league scorers ("Unspecified" when no type was entered).', g.shot_types)}
       ${splitTable('By period', 'Shots with tracked locations only.', g.periods)}
-      ${splitTable('Situations', 'Rebound = within 3 seconds of the same team\'s previous shot. HockeyTech quality = the league scorers\' own quality-chance flag.', {'Rebounds': g.rebound, 'HockeyTech quality chances': g.ht_quality})}
+      ${splitTable('Situations', 'Rebound = within 3 seconds of the same team\'s previous shot. HockeyTech quality = the league scorers\' own quality-chance flag.', g.rebound && {'Rebounds': g.rebound, 'HockeyTech quality chances': g.ht_quality})}
     </div>
     <div class="card"><h2>Goals against by situation</h2><p class="note">From the official play-by-play; excludes empty-net goals and shootouts.</p>
       <table><thead><tr><th class="l"></th><th>Even strength</th><th>Opponent power play</th><th>Opponent shorthanded</th><th>Penalty shot</th></tr></thead>
@@ -401,7 +504,7 @@ function insights() {
   const scopeTxt = () => `goalies with ${+$('#mingp').value||0}+ GP`;
   if (busiest) out.push(`${busiest.name} (${busiest.team}) has faced the most shots per 60 minutes among ${scopeTxt()}: ${f2(busiest.sa_per60)}. [${esc(s.name)}]`);
   const over = q.filter(g => g.dsv_pct != null).sort((a, b) => b.dsv_pct - a.dsv_pct)[0];
-  if (over) out.push(`Based on shot locations, ${over.name} (${over.team}) has an expected SV% of ${f3(over.xsv_pct)} and an actual SV% of ${f3(over.loc_sv_pct)} on those same shots: ${(over.dsv_pct*100).toFixed(1)} percentage points above expected, the most among ${scopeTxt()}. [${esc(s.name)}]`);
+  if (over) out.push(`Based on shot locations, ${over.name} (${over.team}) has an expected SV% of ${f3(over.xsv_pct)} and an actual SV% of ${f3(over.loc_sv_pct)} on those same shots: ${rnd(over.dsv_pct*100,1).toFixed(1)} percentage points above expected, the most among ${scopeTxt()}. [${esc(s.name)}]`);
   const allGames = s.goalies.flatMap(g => g.games.map(x => ({...x, name: g.name})));
   const bySaves = allGames.slice().sort((a, b) => b.sv - a.sv).slice(0, 5);
   const byGsax = allGames.filter(x => x.gsax != null).sort((a, b) => b.gsax - a.gsax).slice(0, 5);
@@ -433,7 +536,8 @@ function method() {
       <li><b>ixG (skaters)</b>: ${esc(d.ixg)}. <b>GAx</b>: ${esc(d.gax)}.</li>
       <li><b>Primary points (P1)</b>: ${esc(d.primary_points)}. <b>EVP</b>: points on goals that were neither power-play nor shorthanded (includes empty-net and 3-on-3 OT goals).</li>
       <li><b>TOI / P/60</b>: ${esc(d.toi)}.</li>
-      <li><b>Point streaks</b>: consecutive games played with a point. "Active" means her most recent game was also her team's most recent game.</li></ul></div>
+      <li><b>Point streaks</b>: consecutive games played with a point. "Active" means her most recent game was also her team's most recent game.</li>
+      <li><b>Date ranges</b>: totals are rebuilt from every game in the range (box scores and play-by-play). Choosing a whole season's dates gives exactly the season numbers. Ice time, P/60, shootouts, empty-net goals against, OT/empty-net/first goals and shot-type/period splits exist only as season totals, so they show "–" or "season view only". Quality starts still use that season's league-average SV%.</li></ul></div>
     <div class="card"><h2>Expected-goals model</h2><p class="note">Logistic regression on ${m.n_shots.toLocaleString()} PWHL shots on goal (all regular seasons and playoffs; goal rate ${pct(m.goal_rate)}). Log-loss ${m.log_loss.toFixed(4)} vs ${m.log_loss_baseline.toFixed(4)} for a model that ignores shot details (lower is better).</p>
       <div class="grid2"><div><b>Calibration (shots grouped by predicted xG)</b><table><thead><tr><th>Group</th><th>Shots</th><th>Predicted goal %</th><th>Actual goal %</th></tr></thead><tbody>
       ${m.deciles.map((x, i) => `<tr><td>${i+1}</td><td>${x.n}</td><td>${pct(x.expected)}</td><td>${pct(x.actual)}</td></tr>`).join('')}</tbody></table></div>
@@ -474,7 +578,7 @@ function sortRows(rows, cols) {
 function sLeaders() {
   const s = season(); const rows = sortRows(squalified(s).slice(), SCOLS);
   return `<div class="card"><h2>${esc(s.name)} skater leaderboard</h2>
-    <p class="note">${rows.length} ${scopeDesc()}. League shooting % ${pct(s.league.sh_pct)}.
+    <p class="note">${rows.length} ${scopeDesc()}. League shooting % ${pct(s.league.sh_pct)}.${rangeNote(s)}${s.isRange ? ' TOI/GP and P/60 exist only as season totals, so they show – here.' : ''}
     GP through FO% are official league numbers except P1, EVP, P/60, ixG and GAx, which are calculated here. Hover a column for its meaning.
     <button class="btn" id="csv">Copy as CSV</button></p>
     <div class="scroll"><table><thead><tr>
@@ -490,13 +594,13 @@ function sRank(s, p, key, higher = true) {
   return `#${pool.filter(x => higher ? key(x) > key(p) : key(x) < key(p)).length + 1} of ${pool.length} ${scopeDesc().split(' with')[0]}`;
 }
 
-function gameRows(p) { const C = DATA.skater_game_cols; return p.games.map(r => Object.fromEntries(C.map((c, i) => [c, r[i]]))); }
+function gameRows(p) { const C = DATA.skater_game_cols; return p._rows || p.games.map(r => Object.fromEntries(C.map((c, i) => [c, r[i]]))); }
 
 function sProfile() {
   const s = season(); const p = s.skaters.find(x => x.player_id === state.skater) || squalified(s)[0];
   if (!p) return '<div class="card">No player matches the filters.</div>';
   state.skater = p.player_id;
-  const streak = p.cur_pt_streak == null ? `longest in a season` : s.complete
+  const streak = s.isRange ? `longest in range · ${p.cur_pt_streak} at range end` : p.cur_pt_streak == null ? `longest in a season` : s.complete
     ? `longest · ended season on ${p.cur_pt_streak}` : `longest · current ${p.cur_pt_streak}${p.streak_active ? '' : ' (not active)'}`;
   const tiles = [
     ['Points', p.pts, sRank(s, p, x => x.pts)], ['Goals', p.g, sRank(s, p, x => x.g)],
@@ -504,7 +608,7 @@ function sProfile() {
     ['Power-play points', p.ppp, sRank(s, p, x => x.ppp)],
     ['Shooting %', pct(p.sh_pct), `${p.g} G on ${p.sog} SOG · league ${pct(s.league.sh_pct)}`],
     ['Goals above expected', sgn(p.gax), p.ixg != null ? `${p.loc_goals} G vs ${f2(p.ixg)} ixG` : ''],
-    ['Ice time / game', mmss(p.toi_gp), p.pts60 != null ? `${f2(p.pts60)} points per 60` : ''],
+    ['Ice time / game', mmss(p.toi_gp), s.isRange ? 'season view only' : p.pts60 != null ? `${f2(p.pts60)} points per 60` : ''],
     ['Point streak', p.best_pt_streak, streak],
     p.foa >= 20 ? ['Faceoffs', pct(p.fo_pct), `${p.fow}/${p.foa} won`] : ['Hits / blocks', `${p.hits} / ${p.blocks}`, sRank(s, p, x => x.hits + x.blocks) + ' combined'],
   ];
@@ -515,10 +619,10 @@ function sProfile() {
     <div class="tiles">${tiles.map(t => `<div class="tile"><div class="k">${t[0]}</div><div class="v">${t[1]}</div><div class="r">${t[2]||'&nbsp;'}</div></div>`).join('')}</div>
     <p class="sub">Ranks are among ${scopeDesc()} (change Position / Rookies / Min. GP above). Location-based stats cover ${p.loc_shots} of ${p.sog} shots on goal${p.loc_coverage != null ? ` (${pct(p.loc_coverage)})` : ''}.</p>
     <div class="grid2" style="margin-top:16px">
-      <div class="card"><h2>Shots on goal, by location</h2><p class="note">Every tracked shot on goal by ${esc(p.last_name||p.name)}, attacking the net on the right${p.avg_shot_dist != null ? `. Average distance ${p.avg_shot_dist} ft` : ''}. Empty-net shots excluded.</p>
+      <div class="card"><h2>Shots on goal, by location</h2><p class="note">Every tracked shot on goal by ${esc(p.last_name||p.name)}, attacking the net on the right${p.avg_shot_dist != null ? `. Average distance ${rnd(p.avg_shot_dist, 1).toFixed(1)} ft` : ''}. Empty-net shots excluded.</p>
         <div class="legend"><span><span class="sw" style="background:var(--s1)"></span>Shot on goal</span><span><span class="sw" style="background:var(--s2)"></span>Goal</span></div>
         <div id="rink"></div></div>
-      <div class="card"><h2>Points through the season</h2><p class="note">Cumulative points by game.</p><div id="roll"></div></div>
+      <div class="card"><h2>${s.isRange ? 'Points through the range' : 'Points through the season'}</h2><p class="note">Cumulative points by game.</p><div id="roll"></div></div>
     </div>
     <div class="grid2">
       <div class="card"><h2>How the points came</h2><p class="note">From the official play-by-play (reconciled with official totals).</p><table><tbody>
@@ -527,7 +631,7 @@ function sProfile() {
         <tr><td class="l">Even strength</td><td>${p.ev_pts}</td><td class="l">Power play</td><td>${p.ppp}</td></tr>
         <tr><td class="l">Shorthanded</td><td>${p.shp}</td><td class="l">Game-winning goals</td><td>${p.gwg}</td></tr>
         <tr><td class="l">Points in 1st / 2nd / 3rd / OT</td><td colspan="3" class="l">${per.join(' / ')}</td></tr>
-        <tr><td class="l">OT goals · EN goals · first goals</td><td colspan="3" class="l">${p.otg} · ${p.eng} · ${p.first_goals}</td></tr>
+        <tr><td class="l">OT goals · EN goals · first goals</td><td colspan="3" class="l">${s.isRange ? 'season view only' : `${p.otg} · ${p.eng} · ${p.first_goals}`}</td></tr>
         <tr><td class="l">Multi-point games · hat tricks</td><td colspan="3" class="l">${p.multi_pt_games} · ${p.hat_tricks}</td></tr>
         <tr><td class="l">Longest goal streak</td><td colspan="3" class="l">${p.best_g_streak} game${p.best_g_streak === 1 ? '' : 's'}</td></tr>
       </tbody></table></div>
@@ -536,21 +640,21 @@ function sProfile() {
         <tr><td class="l">Expected goals (ixG)</td><td>${f2(p.ixg)}</td></tr>
         <tr><td class="l">Goals on those shots</td><td>${p.loc_goals ?? '–'}</td></tr>
         <tr><td class="l">Goals above expected</td><td class="${cls(p.gax)}">${sgn(p.gax)}</td></tr>
-        <tr><td class="l">Average xG per shot</td><td>${p.ixg_per_shot != null ? p.ixg_per_shot.toFixed(3) : '–'}</td></tr>
+        <tr><td class="l">Average xG per shot</td><td>${p.ixg_per_shot != null ? rnd(p.ixg_per_shot, 3).toFixed(3) : '–'}</td></tr>
         <tr><td class="l">High-danger shots (share)</td><td>${p.hd_shots} (${pct(p.hd_share)})</td></tr>
         <tr><td class="l">High-danger goals</td><td>${p.hd_goals}</td></tr>
         <tr><td class="l">Rebound goals</td><td>${p.rebound_goals}</td></tr>
       </tbody></table></div>
-      <div class="card"><h2>By shot type</h2><p class="note">As recorded by league scorers.</p><table><thead><tr><th class="l"></th><th>Shots</th><th>Goals</th><th>SH%</th></tr></thead><tbody>
-        ${Object.entries(p.shot_types).map(([k, v]) => `<tr><td class="l">${esc(k)}</td><td>${v.shots}</td><td>${v.goals}</td><td>${pct(v.goals / v.shots)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="card"><h2>By shot type</h2>${!p.shot_types ? '<p class="note">Shown in the whole-season view.</p>' : `<p class="note">As recorded by league scorers.</p><table><thead><tr><th class="l"></th><th>Shots</th><th>Goals</th><th>SH%</th></tr></thead><tbody>
+        ${Object.entries(p.shot_types).map(([k, v]) => `<tr><td class="l">${esc(k)}</td><td>${v.shots}</td><td>${v.goals}</td><td>${pct(v.goals / v.shots)}</td></tr>`).join('')}</tbody></table>`}</div>
       <div class="card"><h2>Physical &amp; faceoffs</h2><p class="note">Official league totals.</p><table><tbody>
         <tr><td class="l">Hits</td><td>${p.hits}</td><td class="l">Blocked shots</td><td>${p.blocks}</td></tr>
-        <tr><td class="l">Penalty minutes</td><td>${p.pim}</td><td class="l">Minors / majors</td><td>${p.minors} / ${p.majors}</td></tr>
+        <tr><td class="l">Penalty minutes</td><td>${p.pim}</td><td class="l">Minors / majors</td><td>${p.minors == null ? '–' : `${p.minors} / ${p.majors}`}</td></tr>
         <tr><td class="l">Faceoffs won</td><td>${p.fow}/${p.foa}</td><td class="l">FO%</td><td>${pct(p.fo_pct)}</td></tr>
-        <tr><td class="l">Shootout</td><td colspan="3" class="l">${p.so_att ? `${p.so_g} goals on ${p.so_att} attempts` : 'no attempts'}</td></tr>
+        <tr><td class="l">Shootout</td><td colspan="3" class="l">${s.isRange ? 'season view only' : p.so_att ? `${p.so_g} goals on ${p.so_att} attempts` : 'no attempts'}</td></tr>
       </tbody></table></div>
     </div>
-    ${p.games.length ? `<div class="card"><h2>Game log</h2><p class="note">A1 = first assists.</p><div class="scroll"><table><thead><tr><th class="l">Date</th><th class="l">Opp</th><th>G</th><th>A</th><th>A1</th><th>PTS</th><th>+/-</th><th>SOG</th><th>HIT</th><th>BLK</th><th>FO</th><th>PIM</th><th>Season pts</th></tr></thead><tbody>
+    ${p.games.length ? `<div class="card"><h2>Game log</h2><p class="note">A1 = first assists.</p><div class="scroll"><table><thead><tr><th class="l">Date</th><th class="l">Opp</th><th>G</th><th>A</th><th>A1</th><th>PTS</th><th>+/-</th><th>SOG</th><th>HIT</th><th>BLK</th><th>FO</th><th>PIM</th><th>${s.isRange ? 'Range pts' : 'Season pts'}</th></tr></thead><tbody>
       ${gameRows(p).reverse().map(x => `<tr><td class="l">${esc(x.date)}</td><td class="l">${x.home?'vs':'@'} ${esc(x.opp)}</td><td>${x.g}</td><td>${x.a}</td><td>${x.a1}</td><td><b>${x.g + x.a}</b></td><td>${sgn1(x.pm)}</td><td>${x.sog}</td><td>${x.hits}</td><td>${x.blk}</td><td>${x.foa ? `${x.fow}/${x.foa}` : ''}</td><td>${x.pim}</td><td>${x.cum_pts}</td></tr>`).join('')}
       </tbody></table></div></div>` : `<div class="card"><p class="note">Career view: game logs are on each season's page (${p.seasons_played} season${p.seasons_played === 1 ? '' : 's'}).</p></div>`}`;
 }
@@ -576,7 +680,7 @@ function drawCum(p) {
     const i = Math.max(0, Math.min(games.length - 1, Math.round((px - m.l) / (W - m.l - m.r) * (games.length - 1))));
     const g = games[i]; xh.setAttribute('x1', X(i)); xh.setAttribute('x2', X(i)); xh.setAttribute('visibility', 'visible');
     xd.setAttribute('cx', X(i)); xd.setAttribute('cy', Y(g.cum_pts)); xd.setAttribute('visibility', 'visible');
-    showTip(e, `<b>${esc(g.date)}</b> ${g.home?'vs':'@'} ${esc(g.opp)}<br>Game: ${g.g} G, ${g.a} A<br>Season total: <b>${g.cum_pts} points</b> in ${i + 1} GP`);
+    showTip(e, `<b>${esc(g.date)}</b> ${g.home?'vs':'@'} ${esc(g.opp)}<br>Game: ${g.g} G, ${g.a} A<br>Running total: <b>${g.cum_pts} points</b> in ${i + 1} GP`);
   });
   el.querySelector('#hit').addEventListener('mouseleave', () => { hideTip(); xh.setAttribute('visibility','hidden'); xd.setAttribute('visibility','hidden'); });
 }
@@ -604,7 +708,7 @@ function sInsights() {
     leaderLine(q.filter(p => p.toi_gp), 'average ice time', p => p.toi_gp, mmss, true, s.name),
     L('longest point streak', p => p.best_pt_streak, v => `${v} games`, true),
   ].filter(Boolean);
-  const active = s.skaters.filter(p => p.streak_active && p.cur_pt_streak >= 3).sort((a, b) => b.cur_pt_streak - a.cur_pt_streak);
+  const active = s.isRange ? [] : s.skaters.filter(p => p.streak_active && p.cur_pt_streak >= 3).sort((a, b) => b.cur_pt_streak - a.cur_pt_streak);
   for (const p of active.slice(0, 5)) out.push(s.complete
     ? `${p.name} (${p.team}) finished the ${esc(s.name)} on a ${p.cur_pt_streak}-game point streak.`
     : `${p.name} (${p.team}) has an active ${p.cur_pt_streak}-game point streak. [${esc(s.name)}]`);
@@ -665,7 +769,26 @@ function init() {
   const firstReg = DATA.seasons.find(s => s.kind === 'regular' && s.final_games > 0);
   state.season = (firstReg || DATA.seasons[0]).id; sel.value = state.season;
   $('#mingp').value = defaultMin(season());
-  sel.onchange = () => { state.season = sel.value; $('#mingp').value = defaultMin(season()); render(); };
+  sel.onchange = () => { state.season = sel.value; state.range = null; $('#preset').value = ''; $('#dates').hidden = true;
+    $('#mingp').value = defaultMin(season()); render(); };
+  const setRange = r => {
+    state.range = r; $('#dates').hidden = !r;
+    if (r) { const [lo, hi] = extent(baseSeason()); for (const id of ['#from', '#to']) { $(id).min = lo || ''; $(id).max = hi || ''; }
+      $('#from').value = r.from; $('#to').value = r.to; }
+    $('#mingp').value = defaultMin(season()); render();
+  };
+  $('#preset').onchange = () => {
+    const v = $('#preset').value, [lo, hi] = extent(baseSeason());
+    if (!v || !hi) return setRange(null);
+    if (v === 'custom') return setRange(state.range || {from: lo, to: hi});
+    const f = addDays(hi, 1 - +v);  // the last N days, ending on the season's latest game
+    setRange({from: f < lo ? lo : f, to: hi});
+  };
+  $('#from').onchange = $('#to').onchange = () => {
+    let f = $('#from').value, t = $('#to').value; if (!f || !t) return;
+    if (f > t) [f, t] = [t, f];
+    $('#preset').value = 'custom'; setRange({from: f, to: t});
+  };
   $('#mingp').oninput = render;
   $('#pos').onchange = render; $('#rookies').onchange = render;
   $('#goalie').onchange = e => { state[state.mode === 'skaters' ? 'skater' : 'goalie'] = +e.target.value; state.tab = 'profile'; render(); };

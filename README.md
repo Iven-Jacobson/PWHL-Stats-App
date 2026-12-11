@@ -80,6 +80,14 @@ box scores. It is missing for the 2024 preseason.
 **Goalies**: quality starts, GSAx, high-danger SV%, shot maps, rolling SV%,
 splits and game logs.
 
+**Date ranges**: the **Dates** control (Last 7 / 14 / 30 days, or a custom
+range) rebuilds every leaderboard, profile and post idea from the games in that
+range, for any season or the career views. "Last N days" ends on the season's
+latest game. Choosing a whole season's dates reproduces the season numbers
+exactly. Stats the league publishes only as season totals (ice time, P/60,
+shootouts, OT/empty-net/first goals, shot-type and period splits) show "–" or
+"season view only" in a range.
+
 **CSV exports** in `output\csv\` (also linked from the dashboard's Data & methods tab).
 
 ### Notes on the calculated stats

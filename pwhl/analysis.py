@@ -10,6 +10,8 @@ from .skaters import SkaterContext, GAME_COLS, build_group as build_skater_group
 
 QS_SMALL_SAMPLE = (20, 0.885)  # Vollman: <=20 shots and SV% >= .885 also counts
 REALLY_BAD_START = 0.850
+ZONE_IDX = {"high": 0, "medium": 3, "low": 6}  # offsets into a game's zone array
+GA_KINDS = ("ev", "pp", "sh", "ps")
 
 
 def _pct(n, d):
@@ -47,16 +49,28 @@ def build_dataset(con: sqlite3.Connection) -> dict:
         if s["goalie_id"] and (s["game_id"], s["goalie_id"]) in covered and s["xg"] is not None:
             shots_by[(s["season_id"], s["goalie_id"])].append(s)
     xg_by_game = defaultdict(float)
+    # per goalie-game shot detail, so the dashboard can rebuild any date range exactly
+    shot_game = defaultdict(lambda: {"ls": 0, "lg": 0, "d": 0.0, "z": [0, 0, 0.0] * 3})
     for (sid, pid), lst in shots_by.items():
         for s in lst:
             xg_by_game[(s["game_id"], pid)] += s["xg"]
+            a = shot_game[(s["game_id"], pid)]
+            a["ls"] += 1
+            a["lg"] += s["is_goal"]
+            a["d"] += s["dist"]
+            i = ZONE_IDX[s["zone"]]
+            a["z"][i] += 1
+            a["z"][i + 1] += s["is_goal"]
+            a["z"][i + 2] += s["xg"]
 
     goals_by = defaultdict(lambda: {"ev": 0, "pp": 0, "sh": 0, "ps": 0})
+    ga_game = defaultdict(lambda: [0, 0, 0, 0])  # ev, pp, sh, ps per goalie-game
     for g in con.execute("SELECT * FROM goals WHERE goalie_id IS NOT NULL AND empty_net=0"):
         k = (g["season_id"], g["goalie_id"])
         kind = "ps" if g["penalty_shot"] else "pp" if g["power_play"] else \
             "sh" if g["short_handed"] else "ev"
         goals_by[k][kind] += 1
+        ga_game[(g["game_id"], g["goalie_id"])][GA_KINDS.index(kind)] += 1
 
     official = defaultdict(list)
     for r in con.execute("SELECT * FROM official_goalie_stats"):
@@ -70,8 +84,9 @@ def build_dataset(con: sqlite3.Connection) -> dict:
     groups = [(s["season_id"], s["name"], [s["season_id"]],
                "playoffs" if s["playoff"] else "preseason" if s["preseason"] else "regular")
               for s in seasons]
-    reg = [s["season_id"] for s in seasons if not s["playoff"] and not s["preseason"]]
-    po = [s["season_id"] for s in seasons if s["playoff"]]
+    # oldest first, so career game logs, charts and team lists run in date order
+    reg = sorted(s["season_id"] for s in seasons if not s["playoff"] and not s["preseason"])
+    po = sorted(s["season_id"] for s in seasons if s["playoff"])
     groups.append(("career-reg", "Career - all regular seasons", reg, "career"))
     groups.append(("career-po", "Career - all playoffs", po, "career"))
 
@@ -98,7 +113,7 @@ def build_dataset(con: sqlite3.Connection) -> dict:
         goalies = []
         for pid in pids:
             prof = _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game,
-                            goals_by, teams, games, players, league_sv)
+                            goals_by, teams, games, players, league_sv, shot_game, ga_game)
             if prof:
                 goalies.append(prof)
         goalies.sort(key=lambda g: -g["seconds"])
@@ -108,7 +123,7 @@ def build_dataset(con: sqlite3.Connection) -> dict:
         out_seasons.append({
             "id": str(key), "name": name, "kind": kind, "season_ids": sids, "complete": complete,
             "final_games": n_games, "max_team_games": max_team_games,
-            "league": {"sv_pct": round(league_sv, 4) if league_sv else None,
+            "league": {"sv_pct": round(league_sv, 8) if league_sv else None,
                        "shots": lg_sa, "saves": lg_sv,
                        "xg_shots": sum(len(shots_by[(s, p)]) for (s, p) in shots_by if s in sids),
                        "sh_pct": sk_league["sh_pct"]},
@@ -133,7 +148,7 @@ def build_dataset(con: sqlite3.Connection) -> dict:
 
 
 def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
-             teams, games, players, league_sv):
+             teams, games, players, league_sv, shot_game, ga_game):
     off_rows = [r for sid in sids for r in official.get((sid, pid), [])]
     if not off_rows:
         return None
@@ -162,6 +177,7 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
         dec = "W" if g["win"] else "SOL" if g["so_loss"] else "OTL" if g["ot_loss"] else \
             "L" if g["loss"] else ""
         xga = xg_by_game.get((g["game_id"], pid))
+        sg = shot_game.get((g["game_id"], pid))
         log_out.append({
             "game_id": g["game_id"], "date": gm.get("game_date"),
             "opp": teams.get((g["season_id"], g["opp_team_id"]), "?"),
@@ -170,9 +186,15 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
             "toi": g["seconds"], "sa": g["shots_against"], "sv": g["saves"],
             "ga": g["goals_against"], "so": g["shutout"],
             "score": f"{gm.get('home_goals')}-{gm.get('away_goals')}" if g["is_home"] is not None else "",
-            "xga": round(xga, 2) if xga is not None else None,
-            "gsax": round(xga - g["goals_against"], 2) if xga is not None else None,
-            "qs": is_qs, "rbs": is_rbs})
+            "xga": round(xga, 6) if xga is not None else None,
+            "gsax": round(xga - g["goals_against"], 6) if xga is not None else None,
+            "qs": is_qs, "rbs": is_rbs,
+            # detail for date-range views: tracked shots/goals, distance sum,
+            # [shots, goals, xG] for high/medium/low danger, GA by ev/pp/sh/penalty shot
+            "ls": sg["ls"] if sg else 0, "lg": sg["lg"] if sg else 0,
+            "dsum": round(sg["d"], 6) if sg else 0,
+            "zn": [round(v, 6) if isinstance(v, float) else v for v in sg["z"]] if sg else None,
+            "gas": ga_game.get((g["game_id"], pid), [0, 0, 0, 0])})
 
     # location-based metrics
     S = [s for sid in sids for s in shots_by.get((sid, pid), [])]
@@ -187,7 +209,7 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
         gl = sum(s["is_goal"] for s in sub)
         xg = sum(s["xg"] for s in sub)
         return {"shots": n, "goals": gl, "sv_pct": _pct(n - gl, n),
-                "xsv_pct": _pct(n - xg, n), "gsax": round(xg - gl, 2)}
+                "xsv_pct": _pct(n - xg, n), "gsax": round(xg - gl, 8)}
 
     zones = {z: split(lambda s, z=z: s["zone"] == z) for z in ("high", "medium", "low")}
     types = {SHOT_TYPES[t]: split(lambda s, t=t: s["shot_type"] == t) for t in SHOT_TYPES}
@@ -206,7 +228,7 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
         x, y = s["x"], s["y"]
         if not s.get("attack_right", True):
             x, y = 600 - x, 300 - y  # rotate 180 deg so left/right stay true
-        shot_map.append([x, y, s["is_goal"], round(s["xg"], 3)])
+        shot_map.append([x, y, s["is_goal"], round(s["xg"], 3), s["game_id"]])
 
     ga_kind = defaultdict(int)
     for sid in sids:
@@ -233,11 +255,11 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
         "starts": len(starts), "qs": qs, "qs_pct": _pct(qs, len(starts)), "rbs": rbs,
         "ga_by_strength": dict(ga_kind),
         "loc_shots": len(S), "loc_coverage": _pct(len(S), sa),
-        "xga": round(xga, 2), "gsax": round(xga - ga_loc, 2) if S else None,
-        "gsax_per60": round((xga - ga_loc) * 3600 / loc_secs, 3) if loc_secs else None,
+        "xga": round(xga, 8), "gsax": round(xga - ga_loc, 8) if S else None,
+        "gsax_per60": round((xga - ga_loc) * 3600 / loc_secs, 8) if loc_secs else None,
         "xsv_pct": _pct(len(S) - xga, len(S)), "loc_sv_pct": _pct(len(S) - ga_loc, len(S)),
-        "dsv_pct": round(_pct(len(S) - ga_loc, len(S)) - _pct(len(S) - xga, len(S)), 4) if S else None,
-        "avg_shot_dist": round(sum(s["dist"] for s in S) / len(S), 1) if S else None,
+        "dsv_pct": round((xga - ga_loc) / len(S), 8) if S else None,
+        "avg_shot_dist": round(sum(s["dist"] for s in S) / len(S), 8) if S else None,
         "zones": zones, "shot_types": types, "periods": periods,
         "rebound": rebound, "ht_quality": ht_quality,
         "shot_map": shot_map, "games": log_out,
