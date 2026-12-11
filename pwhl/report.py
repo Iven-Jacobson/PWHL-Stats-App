@@ -10,7 +10,7 @@ from pathlib import Path
 from .analysis import build_dataset
 
 LEADER_COLS = ["name", "team", "gp", "starts", "w", "l", "otl", "sol", "so", "minutes", "sa", "sv",
-               "ga", "sv_pct", "gaa", "sa_per60", "qs", "qs_pct", "rbs", "xga", "gsax",
+               "ga", "sv_pct", "gaa", "sa_per60", "qs", "qs_pct", "rbs", "gsaa", "xga", "gsax",
                "gsax_per60", "xsv_pct", "dsv_pct", "loc_coverage"]
 SKATER_COLS = ["name", "team", "pos", "rookie", "gp", "g", "a", "pts", "pts_gp", "pm", "pim", "sog",
                "sh_pct", "ppg", "ppa", "ppp", "shg", "shp", "gwg", "otg", "eng", "first_goals",
@@ -79,7 +79,7 @@ def _write_csvs(data: dict, d: Path) -> None:
         with open(d / f"gamelogs_{slug}.csv", "w", newline="", encoding="utf-8-sig") as f:
             w = csv_writer(f)
             cols = ["date", "game_id", "team", "opp", "home", "started", "dec", "toi", "sa",
-                    "sv", "ga", "so", "xga", "gsax", "qs", "rbs"]
+                    "sv", "ga", "so", "gsaa", "xga", "gsax", "qs", "rbs"]
             w.writerow(["goalie"] + cols)
             for g in s["goalies"]:
                 for row in g["games"]:
@@ -305,8 +305,9 @@ function rangeSeason(b, from, to) {
   return {...b, name: `${b.name}, ${rangeLabel(from, to)}`, isRange: true, complete: false, base: b,
     final_games: gameIds.size, max_team_games: Math.max(0, ...Object.values(teamGames).map(s => s.size)),
     league: {sv_pct: lgSa ? lgSv / lgSa : null, shots: lgSa, saves: lgSv, xg_shots: lgLoc, sh_pct: lgS ? lgG / lgS : null},
-    goalies, skaters};
+    goalies: goalies.map(g => ({...g, gsaa: lgSa ? g.sa * (1 - lgSv / lgSa) - g.ga : null})), skaters};
 }
+const gsaaOf = (x, s) => s.league.sv_pct == null ? null : x.sa * (1 - s.league.sv_pct) - x.ga;
 const rangeNote = s => s.isRange ? ` <b>Date range ${esc(rangeLabel(state.range.from, state.range.to))}</b>: rebuilt from ${s.final_games} games' box scores and play-by-play.` : '';
 function qualified(s) {
   const m = +$('#mingp').value || 0;
@@ -340,12 +341,13 @@ const COLS = [
   ['sa','SA'], ['sv','SV'], ['ga','GA'],
   ['sv_pct','SV%',0,g=>f3(g.sv_pct)], ['gaa','GAA',0,g=>f2(g.gaa)], ['sa_per60','SA/60',0,g=>f2(g.sa_per60)],
   ['qs_pct','QS%',0,g=>pct(g.qs_pct)], ['rbs','RBS'],
+  ['gsaa','GSAA',0,g=>`<span class="${cls(g.gsaa)}">${sgn(g.gsaa)}</span>`],
   ['xga','xGA',0,g=>f2(g.xga)], ['gsax','GSAx',0,g=>`<span class="${cls(g.gsax)}">${sgn(g.gsax)}</span>`],
   ['gsax_per60','GSAx/60',0,g=>`<span class="${cls(g.gsax_per60)}">${g.gsax_per60==null?'–':(g.gsax_per60>0?'+':'')+rnd(g.gsax_per60,3).toFixed(3)}</span>`],
   ['hd','HD SV%',0,g=>f3(g.zones.high.sv_pct), g=>g.zones.high.sv_pct],
   ['dsv_pct','dSV%',0,g=>`<span class="${cls(g.dsv_pct)}">${g.dsv_pct==null?'–':(g.dsv_pct>0?'+':'')+rnd(g.dsv_pct*100,1).toFixed(1)}</span>`],
 ];
-const TITLES = {sa_per60:'Shots against per 60 min', qs_pct:'Quality start % (of starts)', rbs:'Really bad starts (SV% < .850)',
+const TITLES = {gsaa:'Goals saved above average: goals a league-average goalie would allow on her shots, minus her goals against', sa_per60:'Shots against per 60 min', qs_pct:'Quality start % (of starts)', rbs:'Really bad starts (SV% < .850)',
   xga:'Expected goals against (from shot locations)', gsax:'Goals saved above expected', gsax_per60:'GSAx per 60 minutes',
   hd:'Save % on high-danger shots', dsv_pct:'Actual SV% minus expected SV%, in percentage points', otl:'Overtime losses', sol:'Shootout losses'};
 
@@ -357,8 +359,8 @@ function leaders() {
     if (x == null) return 1; if (y == null) return -1;
     return (typeof x === 'string' ? x.localeCompare(y) : x - y) * state.dir; });
   return `<div class="card"><h2>${esc(s.name)} goalie leaderboard</h2>
-    <p class="note">${rows.length} goalies with at least ${+$('#mingp').value||0} GP. League SV% ${f3(s.league.sv_pct)}.${rangeNote(s)}${s.isRange ? ' QS uses each game\'s season league average; shootout and empty-net totals are season-only.' : ''}
-    Official columns (GP through GAA) match thepwhl.com; QS%, xGA, GSAx, HD SV% and dSV% are calculated here. Click a column to sort and a row to open the goalie.
+    <p class="note">${rows.length} goalies with at least ${+$('#mingp').value||0} GP. League SV% ${f3(s.league.sv_pct)}.${rangeNote(s)}${s.isRange ? ' QS uses each game\'s season league average, GSAA this range\'s; shootout and empty-net totals are season-only.' : ''}
+    Official columns (GP through GAA) match thepwhl.com; QS%, GSAA, xGA, GSAx, HD SV% and dSV% are calculated here (GSAA from official totals only). Click a column to sort and a row to open the goalie.
     <button class="btn" id="csv">Copy as CSV</button></p>
     <div class="scroll"><table><thead><tr>
     ${COLS.map(c => `<th class="${c[2]||''} ${state.sort===c[0]?'sorted':''}" data-k="${c[0]}" title="${TITLES[c[0]]||''}">${c[1]}${state.sort===c[0]?(state.dir>0?' ▲':' ▼'):''}</th>`).join('')}
@@ -382,6 +384,7 @@ function profile() {
     ['SV%', f3(g.sv_pct), rankOf(s, g, x => x.sv_pct)],
     ['GAA', f2(g.gaa), rankOf(s, g, x => x.gaa, false)],
     ['GSAx', sgn(g.gsax), rankOf(s, g, x => x.gsax)],
+    ['GSAA', sgn(g.gsaa), rankOf(s, g, x => x.gsaa)],
     ['High-danger SV%', f3(g.zones.high.sv_pct), rankOf(s, g, x => x.zones.high.shots >= 20 ? x.zones.high.sv_pct : null)],
     ['Quality starts', `${g.qs}/${g.starts}`, pct(g.qs_pct)],
     ['Record', `${g.w}-${g.l}-${g.otl}-${g.sol}`, `W-L-OTL-SOL · ${g.so} SO`],
@@ -416,11 +419,11 @@ function profile() {
     <div class="card"><h2>Goals against by situation</h2><p class="note">From the official play-by-play; excludes empty-net goals and shootouts.</p>
       <table><thead><tr><th class="l"></th><th>Even strength</th><th>Opponent power play</th><th>Opponent shorthanded</th><th>Penalty shot</th></tr></thead>
       <tbody><tr><td class="l">Goals against</td><td>${str.ev||0}</td><td>${str.pp||0}</td><td>${str.sh||0}</td><td>${str.ps||0}</td></tr></tbody></table></div>
-    <div class="card"><h2>Game log</h2><p class="note">QS = quality start, RBS = really bad start. xGA/GSAx are blank when the play-by-play shot count didn't match the box score.</p>
-      <div class="scroll"><table><thead><tr><th class="l">Date</th><th class="l">Opp</th><th class="l">Dec</th><th>TOI</th><th>SA</th><th>SV</th><th>GA</th><th>SV%</th><th>xGA</th><th>GSAx</th><th class="l">Flags</th></tr></thead><tbody>
+    <div class="card"><h2>Game log</h2><p class="note">QS = quality start, RBS = really bad start. GSAA uses the league SV% of the season or date range shown. xGA/GSAx are blank when the play-by-play shot count didn't match the box score.</p>
+      <div class="scroll"><table><thead><tr><th class="l">Date</th><th class="l">Opp</th><th class="l">Dec</th><th>TOI</th><th>SA</th><th>SV</th><th>GA</th><th>SV%</th><th title="Against the league SV% of this view">GSAA</th><th>xGA</th><th>GSAx</th><th class="l">Flags</th></tr></thead><tbody>
       ${logs.map(x => `<tr><td class="l">${esc(x.date)}</td><td class="l">${x.home?'vs':'@'} ${esc(x.opp)}</td><td class="l">${x.dec}${x.started?'':' (relief)'}</td>
         <td>${Math.floor(x.toi/60)}:${String(x.toi%60).padStart(2,'0')}</td><td>${x.sa}</td><td>${x.sv}</td><td>${x.ga}</td><td>${x.sa?f3(x.sv/x.sa):'–'}</td>
-        <td>${f2(x.xga)}</td><td class="${cls(x.gsax)}">${sgn(x.gsax)}</td><td class="l">${[x.so?'SO':'',x.qs?'QS':'',x.rbs?'RBS':''].filter(Boolean).join(' ')}</td></tr>`).join('')}
+        <td class="${cls(gsaaOf(x, s))}">${sgn(gsaaOf(x, s))}</td><td>${f2(x.xga)}</td><td class="${cls(x.gsax)}">${sgn(x.gsax)}</td><td class="l">${[x.so?'SO':'',x.qs?'QS':'',x.rbs?'RBS':''].filter(Boolean).join(' ')}</td></tr>`).join('')}
       </tbody></table></div></div>`;
 }
 
@@ -496,6 +499,7 @@ function insights() {
   lead('save percentage', g => g.sv_pct, f3);
   lead('goals-against average', g => g.gaa, f2, false);
   lead('goals saved above expected', g => g.gsax, sgn);
+  lead('goals saved above average (GSAA)', g => g.gsaa, sgn);
   lead('high-danger save percentage (min. 20 HD shots)', g => g.zones.high.sv_pct, f3, true, g => g.zones.high.shots >= 20);
   lead('quality-start percentage', g => g.qs_pct, pct);
   lead('shutouts', g => g.so, v => v);
@@ -530,6 +534,7 @@ function method() {
     <p><b>Official numbers</b> (GP, W/L, SA, SV, GA, SV%, GAA, SO, shootout) are the league's season totals. <b>Calculated numbers</b> (quality starts, xGA, GSAx, danger zones, splits) come from the official game summaries and play-by-play.</p></div>
     <div class="card"><h2>Definitions</h2><ul>
       <li><b>Quality start (QS)</b>: ${esc(d.quality_start)}.</li><li><b>Really bad start (RBS)</b>: ${esc(d.really_bad_start)}.</li>
+      <li><b>GSAA</b>: ${esc(d.gsaa)}. In a date range it uses the league SV% over that range.</li>
       <li><b>xGA / GSAx</b>: ${esc(d.gsax)}. Positive GSAx = better than an average goalie on the same shots.</li>
       <li><b>High danger</b>: ${esc(d.high_danger)}. <b>Medium</b>: ${esc(d.medium_danger)}.</li>
       <li><b>HockeyTech quality chance</b>: ${esc(d.ht_quality)}.</li>

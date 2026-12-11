@@ -123,7 +123,7 @@ def build_dataset(con: sqlite3.Connection) -> dict:
         out_seasons.append({
             "id": str(key), "name": name, "kind": kind, "season_ids": sids, "complete": complete,
             "final_games": n_games, "max_team_games": max_team_games,
-            "league": {"sv_pct": round(league_sv, 8) if league_sv else None,
+            "league": {"sv_pct": league_sv,  # unrounded: game-log GSAA must add up exactly
                        "shots": lg_sa, "saves": lg_sv,
                        "xg_shots": sum(len(shots_by[(s, p)]) for (s, p) in shots_by if s in sids),
                        "sh_pct": sk_league["sh_pct"]},
@@ -142,6 +142,9 @@ def build_dataset(con: sqlite3.Connection) -> dict:
                 "quality_start": "a start with SV% at or above the league average, or "
                                  "SV% >= .885 when facing 20 or fewer shots (Rob Vollman)",
                 "really_bad_start": "a start with SV% below .850",
+                "gsaa": "Goals Saved Above Average = shots against x (1 - league SV%) minus goals against. "
+                        "Uses only official totals; every shot counts the same. Empty-net goals and "
+                        "shootouts are excluded",
                 "gsax": "Goals Saved Above Expected = expected goals against (xGA) minus actual goals against, "
                         "on shots with tracked locations",
                 "ht_quality": "HockeyTech's own 'quality' flag recorded by the league's scorers"}}
@@ -189,6 +192,7 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
             "xga": round(xga, 6) if xga is not None else None,
             "gsax": round(xga - g["goals_against"], 6) if xga is not None else None,
             "qs": is_qs, "rbs": is_rbs,
+            "gsaa": round(g["shots_against"] * (1 - league_sv) - g["goals_against"], 6) if league_sv else None,
             # detail for date-range views: tracked shots/goals, distance sum,
             # [shots, goals, xG] for high/medium/low danger, GA by ev/pp/sh/penalty shot
             "ls": sg["ls"] if sg else 0, "lg": sg["lg"] if sg else 0,
@@ -249,6 +253,8 @@ def _profile(pid, sids, kind, official, gamelog, shots_by, xg_by_game, goals_by,
         "so": tot["shutouts"], "sa": sa, "sv": svs, "ga": ga, "en_ga": tot["empty_net_ga"],
         "sv_pct": _pct(svs, sa), "gaa": round(ga * 3600 / secs, 8) if secs else None,
         "sa_per60": round(sa * 3600 / secs, 8) if secs else None,
+        # goals an average goalie (league SV%) would allow on her shots, minus her goals against
+        "gsaa": round(sa * (1 - league_sv) - ga, 8) if league_sv else None,
         "so_attempts": tot["so_attempts"], "so_ga": tot["so_goals_against"],
         "so_sv_pct": _pct(tot["so_attempts"] - tot["so_goals_against"], tot["so_attempts"]),
         # derived
