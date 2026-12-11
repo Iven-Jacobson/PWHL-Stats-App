@@ -1,0 +1,73 @@
+name: Update PWHL goalie stats
+
+on:
+  schedule:
+    # 09:00 UTC = 4 AM Eastern / 1 AM Pacific, after every night's games are final.
+    - cron: "0 9 * * *"
+  workflow_dispatch: {}  # adds a "Run workflow" button for on-demand updates
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Completed games are cached between runs, so a normal night takes
+      # seconds. If the cache is ever lost, the first run re-downloads
+      # everything (about 20 minutes).
+      - name: Restore downloaded game data
+        uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: pwhl-raw-${{ github.run_id }}
+          restore-keys: pwhl-raw-
+
+      - name: Download new games
+        run: python -m pwhl update
+
+      - name: Check accuracy against official totals
+        id: validate
+        continue-on-error: true
+        run: python -m pwhl validate
+
+      - name: Build dashboard
+        run: |
+          python -m pwhl report
+          cp output/dashboard.html output/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: output
+
+      # If the numbers don't reconcile, still publish (the dashboard shows a red
+      # warning badge) but mark the run as failed so GitHub emails you.
+      - name: Flag validation problems
+        if: steps.validate.outcome == 'failure'
+        run: |
+          echo "::error::Validation found differences from the official totals. See output/validation_report.txt"
+          exit 1
+
+  deploy:
+    needs: build
+    if: always() && needs.build.result != 'cancelled' && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,6 @@
+# Generated locally / in GitHub Actions; not stored in the repo
+data/
+output/
+__pycache__/
+*.pyc
+.claude/
